@@ -14,13 +14,14 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Iterator, Literal, Mapping
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 try:
     import tomllib
@@ -123,13 +124,14 @@ def load_rust_extension(
 
     crate = _discover_crate(workspace, python_module)
     features = tuple(dict.fromkeys((*crate.features, *additional_features)))
+    cache_root = _cache_root(cache_dir)
     context = _build_context(
         crate,
         features=features,
         build_fingerprint=build_fingerprint,
         extension_module=load_module,
+        cache_dir=cache_root,
     )
-    cache_root = _cache_root(cache_dir)
     extension_path = _cached_extension_path(
         cache_root, crate, context.fingerprint, load_module
     )
@@ -250,18 +252,14 @@ def _build_context(
     features: tuple[str, ...] | None = None,
     build_fingerprint: Mapping[str, object] | None = None,
     extension_module: str | None = None,
+    cache_dir: Path | None = None,
 ) -> _BuildContext:
     if features is None:
         features = crate.features
     if extension_module is None:
         extension_module = crate.python_module
     source_digest = _source_digest(crate.workspace, crate.source_inputs)
-    toolchain = {
-        "cargo": _command_version(
-            "cargo", "--version", "--verbose", cwd=crate.workspace
-        ),
-        "rustc": _command_version("rustc", "-vV", cwd=crate.workspace),
-    }
+    toolchain = query_rust_toolchain(crate.workspace, cache_dir)
     python_abi = {
         "cache_tag": sys.implementation.cache_tag,
         "ext_suffix": sysconfig.get_config_var("EXT_SUFFIX"),
@@ -330,7 +328,31 @@ def _source_files(workspace: Path) -> Iterator[Path]:
             yield root_path / filename
 
 
-def _command_version(command: str, *arguments: str, cwd: Path) -> str:
+def query_rust_toolchain(
+    workspace: Path,
+    cache_dir: Path | None = None,
+    timeout: float | None = None,
+) -> dict[str, str]:
+    """The cargo and rustc versions that key cached builds of ``workspace``.
+
+    Queried under a cache lock: rustup may install the pinned toolchain on first
+    use, and concurrent installs fail.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    lock_path = _cache_root(cache_dir) / "locks" / "rust-toolchain.lock"
+    with _filesystem_lock(path=lock_path, deadline=deadline):
+        return {
+            "cargo": _command_version(
+                "cargo", "--version", "--verbose", cwd=workspace, deadline=deadline
+            ),
+            "rustc": _command_version("rustc", "-vV", cwd=workspace, deadline=deadline),
+        }
+
+
+def _command_version(
+    command: str, *arguments: str, cwd: Path, deadline: float | None
+) -> str:
+    command_line = f"{command} {' '.join(arguments)}"
     try:
         result = subprocess.run(
             [command, *arguments],
@@ -338,10 +360,21 @@ def _command_version(command: str, *arguments: str, cwd: Path) -> str:
             capture_output=True,
             text=True,
             cwd=cwd,
+            timeout=None if deadline is None else max(0.0, deadline - time.monotonic()),
         )
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
-            f"failed to query the Rust toolchain with `{command} {' '.join(arguments)}`"
+            f"querying the Rust toolchain with `{command_line}` timed out"
+        ) from exc
+    except (OSError, subprocess.CalledProcessError) as exc:
+        stderr = (
+            (exc.stderr or "").strip()
+            if isinstance(exc, subprocess.CalledProcessError)
+            else ""
+        )
+        raise RuntimeError(
+            f"failed to query the Rust toolchain with `{command_line}`"
+            + (f": {stderr}" if stderr else "")
         ) from exc
     return result.stdout.strip()
 
@@ -380,10 +413,18 @@ def _cached_extension_path(
 
 
 @contextmanager
-def _filesystem_lock(path: Path) -> Iterator[None]:
+def _filesystem_lock(path: Path, deadline: float | None = None) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(path):
+    lock = FileLock(path)
+    timeout = -1 if deadline is None else max(0, deadline - time.monotonic())
+    try:
+        lock.acquire(timeout=timeout, poll_interval=0.1)
+    except Timeout:
+        raise RuntimeError(f"timed out waiting for {path}") from None
+    try:
         yield
+    finally:
+        lock.release()
 
 
 def _cargo_build(

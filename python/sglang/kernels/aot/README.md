@@ -12,7 +12,7 @@
 `sglang-kernel` provides optimized compute primitives for LLM inference engines, enabling efficient inference for large language models and vision-language models through custom kernel operations. The source tree lives under the `python/sglang/kernels/aot/` directory and the Python import path remains `sgl_kernel`.
 
 ## Installation
-Requires torch == 2.13.0
+Requires torch == 2.14.1
 
 ```bash
 # Latest version
@@ -22,7 +22,7 @@ pip3 install sglang-kernel --upgrade
 ## Building from Source
 Requires
 - CMake ≥3.31,
-- Python ≥3.10
+- Python ≥3.11
 - scikit-build-core
 - ninja(optional)
 
@@ -49,8 +49,8 @@ make build MAX_JOBS=2 CMAKE_ARGS="-DSGL_KERNEL_COMPILE_THREADS=1"
 Windows ARM64 builds require native ARM64 Python, CUDA-enabled ARM64 PyTorch,
 CUDA Toolkit 13+, and Visual Studio Build Tools with the ARM64 C++ toolchain.
 The Windows wheel intentionally contains the SM100+ `common_ops` module and
-omits optional Linux-oriented modules (FA3, FlashMLA, InfLLM-V2, spatial ops,
-and bundled Triton kernels).
+omits InfLLM-V2 and the extended CUDA operators. FA3, FlashMLA, spatial ops,
+and bundled Triton kernels are no longer built by this package on any platform.
 
 ```powershell
 .\build_windows_arm64.ps1 `
